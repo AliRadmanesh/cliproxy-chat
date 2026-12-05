@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "skills": {
+    "security-audit": {
+      "source": "cloudflare/security-audit-skill",
+      "commit": "c1c8a8c1471069fb0e188eeaff69b8e8db6564a8",
+      "sourceType": "github",
+      "skillPath": "skills/security-audit/SKILL.md",
+      "computedHash": "8513eb3b2c39b8d05ef4f47b32ef4d18280b93a5efb91d8df6272f7435034af5"
+    },
+    "ui-sdk": {
+      "source": "vercel-labs/ui",
+      "commit": "3fe7192e00cc14700ac9a29b4e4776e7467df84d",
+      "sourceType": "github",
+      "skillPath": "packages/core/skills/ui-sdk/SKILL.md",
+      "computedHash": "780dfb7ccc0917df009a10faee5dc13118d67b168d90b5befba9b86340688587"
+    }
+  }
+}
