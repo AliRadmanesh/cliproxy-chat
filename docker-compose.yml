@@ -1,0 +1,9 @@
+services:
+  chat:
+    build: .
+    env_file: .env
+    ports: ["8080:8080"]
+    volumes: ["chat-data:/data"]   # sqlite db, session key, CLIProxyAPI auths/
+    restart: unless-stopped
+volumes:
+  chat-data:
