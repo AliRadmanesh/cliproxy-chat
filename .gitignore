@@ -1,0 +1,17 @@
+# secrets
+.env
+.env.*
+!.env.example
+auths/
+data/
+
+# build
+node_modules/
+chat/web/dist/*
+!chat/web/dist/.gitkeep
+/bin/
+*.exe
+
+# misc
+.DS_Store
+.claude/settings.local.json
