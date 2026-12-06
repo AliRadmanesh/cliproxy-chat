@@ -1,0 +1,945 @@
+[
+ {
+  "verdict": "confirmed",
+  "fingerprint": "agent-native-cooloff-global-dos-by-any-user",
+  "title": "A caller-caused upstream error disables native web search for all users for 10 minutes",
+  "description": "Agent.Run sets one process-wide 10-minute cooloff whenever the native search level fails before any text, including for errors the caller can cause. The upstream returns HTTP 400 `unknown provider for model X` for an unrouteable model, and an unrestricted user may send any model name. While the cooloff is active every user's Claude search turn falls back to the client-side tool loop.",
+  "root_cause": "Caller-induced 4xx errors are treated as an upstream-health signal for a shared circuit breaker.",
+  "intended_behavior": "Only upstream outages (5xx, 429, network errors) should trip the breaker.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/handlers.go",
+    "line": 158,
+    "scope": "handleChat",
+    "description": "An authenticated user POSTs /api/chat. decode reads the body (32 MB cap), Validate runs, and p.Allows(req.Model) runs. Any user whose allowlist permits a claude* model, or an unrestricted user, reaches Run with attacker-shaped model name and content."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/agent/types.go",
+    "line": 80,
+    "scope": "Request.Validate",
+    "description": "Image parts are checked only for user role, media type in {png,jpeg,webp,gif} and non-empty data. Base64 validity is not checked, and the model name is only checked to be non-empty."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/agent/native.go",
+    "line": 56,
+    "scope": "runNative",
+    "description": "toClaude forwards the image data and text verbatim to /v1/messages. A non-200 response returns upstreamError with wroteText=false. An SSE 'error' event returns an error at native.go:105 before any text. A transport error returns 'upstream unreachable'."
+   },
+   {
+    "kind": "sink",
+    "file": "chat/internal/agent/agent.go",
+    "line": 52,
+    "scope": "Agent.Run",
+    "description": "When err != nil, wroteText is false and ctx.Err() is nil, nativeDownUntil.Store(now+10m) is set on the shared Agent. The gate at agent.go:46 then skips runNative for every user's search turn until it expires. runLoop at agent.go:54 handles those turns instead."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/agent/agent.go",
+    "line": 25,
+    "description": "nativeDownUntil is an atomic.Int64 field on the shared Agent, with no per-user or per-error-class scoping."
+   },
+   {
+    "file": "chat/internal/agent/agent.go",
+    "line": 48,
+    "description": "Only err==nil, wroteText or a cancelled ctx skip the cooloff. Every other error, including caller-caused 4xx, trips it."
+   },
+   {
+    "file": "chat/internal/agent/types.go",
+    "line": 80,
+    "description": "Validation does not check base64 validity or model-name existence, so upstream-invalid payloads reach upstream."
+   },
+   {
+    "file": "chat/internal/agent/loop.go",
+    "line": 213,
+    "description": "upstreamError turns any non-200 response into a generic error with no distinction between 4xx caller errors and 5xx outages."
+   },
+   {
+    "file": "chat/internal/agent/agent.go",
+    "line": 54,
+    "description": "The fallback is runLoop over the Chain, so search still works. Impact is limited to a different provider, quality and cost, not denial of service."
+   }
+  ],
+  "conditions": [
+   {
+    "kind": "authentication_level",
+    "description": "Any active user."
+   },
+   {
+    "kind": "authorization_role",
+    "description": "The user has no model allowlist (default), or is allowed a claude* model."
+   },
+   {
+    "kind": "system_configuration",
+    "description": "claude_native must be in SEARCH_ORDER (NativeOK)."
+   }
+  ],
+  "execution": {
+   "attacker_perspective": "An authenticated user.",
+   "payloads": [
+    "POST /api/chat {\"model\":\"claude-nonexistent\",\"search\":true,...}"
+   ],
+   "instructions": [
+    "With a stub upstream returning 400 on /v1/messages, run one failing search turn, then a normal one, and check which endpoints are called."
+   ],
+   "observed_result": "After the failing turn the cooloff was set about 10 minutes ahead; the next user's search turn made no /v1/messages call and used chat/completions instead. In the upstream source an unknown model yields 400 model_not_found via the shared provider resolution that /v1/messages also uses. Not run against the real upstream."
+  },
+  "remediation": {
+   "strategy": "Only set the cooloff for 5xx, 429 or network errors: have upstreamError return a typed error with the status and skip the cooloff for other 4xx.",
+   "code_changes": [
+    {
+     "file_name": "chat/internal/agent/agent.go",
+     "fixed_code": "if err != nil && !wroteText && ctx.Err()==nil && isOutage(err) { nativeDownUntil.Store(...) }"
+    }
+   ]
+  },
+  "severity": {
+   "likelihood": {
+    "score": "medium",
+    "reason": "One request per 10 minutes keeps it active."
+   },
+   "impact": {
+    "score": "low",
+    "reason": "Other users lose native search for a window and their queries go to third-party providers; no data exposed to the attacker, no outage."
+   },
+   "overall_severity": "low"
+  },
+  "confidence": {
+   "score": "medium",
+   "reason": "Mechanism reproduced and upstream 400 traced in source; real upstream not exercised."
+  }
+ },
+ {
+  "verdict": "confirmed",
+  "fingerprint": "agent/fetch-url-error-text-internal-dns-ip-oracle",
+  "title": "fetch_url errors reveal whether a name resolves to a blocked address and which IP, via the SSE stream",
+  "description": "Fetcher.Fetch returns the raw HTTP client error, and the agent loop sends err.Error() to the browser in the search_result event. The SSRF guard error is wrapped with the resolved address, so a user who gets the model to fetch a chosen hostname can tell a name that resolves to a private address from a nonexistent name, and read the address.",
+  "root_cause": "Transport errors are relayed verbatim instead of being mapped to a fixed set of messages.",
+  "intended_behavior": "Errors shown to users should not disclose internal resolution results; web_search already returns a constant on failure.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/handlers.go",
+    "line": 158,
+    "scope": "POST /api/chat handleChat",
+    "description": "Authenticated user submits a chat request (decoded at line 161, validated at 164); the agent loop then runs and the model may call fetch_url with a user-steered URL."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/search/fetch.go",
+    "line": 43,
+    "scope": "dialer.Control",
+    "description": "Dial guard runs on the resolved address and returns errors.New('blocked address'); net.Dialer wraps Control errors in an OpError that carries the network and resolved address."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/search/fetch.go",
+    "line": 110,
+    "scope": "Fetcher.Fetch",
+    "description": "Returns the raw error from f.client.Do (a *url.Error containing the URL and the underlying dial error) unmodified; checkURL errors earlier are static strings."
+   },
+   {
+    "kind": "sink",
+    "file": "chat/internal/agent/loop.go",
+    "line": 297,
+    "scope": "toolRunner.run",
+    "description": "emit(Event{Type:'search_result', Error: err.Error()}) sends the raw text to the browser; line 298 returns the same text to the model."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/search/fetch.go",
+    "line": 43,
+    "description": "The guard error itself is generic text; the resolved ip:port is added by the net package wrapper, which was not executed here."
+   },
+   {
+    "file": "chat/internal/agent/loop.go",
+    "line": 297,
+    "description": "Unfiltered err.Error() is placed in the client-visible SSE event."
+   },
+   {
+    "file": "chat/internal/agent/loop.go",
+    "line": 287,
+    "description": "The web_search failure path sends a constant 'search failed' to the browser, showing the intended pattern that fetch_url omits."
+   },
+   {
+    "file": "chat/internal/search/fetch.go",
+    "line": 108,
+    "description": "client.Do error is returned at line 110 without wrapping or categorization; the client has no Proxy so DNS is resolved locally in the container."
+   }
+  ],
+  "conditions": [
+   {
+    "kind": "authentication_level",
+    "description": "Any active user with search enabled."
+   },
+   {
+    "kind": "user_interaction",
+    "description": "The model must choose to call fetch_url on the user-supplied URL; this is common but not deterministic."
+   },
+   {
+    "kind": "environmental_dependency",
+    "description": "Only names that resolve inside the container network (for example compose service names) reveal anything new."
+   }
+  ],
+  "execution": {
+   "attacker_perspective": "An authenticated user steering the model.",
+   "payloads": [
+    "Ask the assistant to fetch http://<internal-service-name>/ and then a nonexistent name"
+   ],
+   "instructions": [
+    "Call Fetch against localhost, 127.0.0.1 and unresolvable names inside the loopback-only sandbox and compare the error text."
+   ],
+   "observed_result": "localhost gave `dial tcp [::1]:80: blocked address`, 127.0.0.1 gave `dial tcp 127.0.0.1:80: blocked address`, and unresolvable names gave `lookup <name>: no such host`."
+  },
+  "remediation": {
+   "strategy": "Map fetch errors to a small fixed set (for example blocked destination, fetch failed) in fetch.go and loop.go, and log the detail server-side only.",
+   "code_changes": [
+    {
+     "file_name": "chat/internal/agent/loop.go",
+     "fixed_code": "emit(Event{Type:\"search_result\", ID:c.ID, Error:\"fetch failed\"}); log.Printf(\"fetch_url: %v\", err)  // and return a generic string to the model"
+    }
+   ]
+  },
+  "severity": {
+   "likelihood": {
+    "score": "low",
+    "reason": "Needs the model to cooperate; retryable."
+   },
+   "impact": {
+    "score": "low",
+    "reason": "Reveals existence and addresses of internal names; no ports, content or access."
+   },
+   "overall_severity": "low"
+  },
+  "confidence": {
+   "score": "high",
+   "reason": "Error text reproduced exactly; reachability through the model is behavioural."
+  }
+ },
+ {
+  "verdict": "rejected",
+  "fingerprint": "search/fetch_url-model-chosen-url-exfil-channel",
+  "title": "fetch_url has no egress or provenance constraint, so injected content could carry conversation data to a public host",
+  "description": "I re-read the trace and it is accurate. The model's tool-call `args.URL` reaches `Fetcher.Fetch` after only a non-empty check, a per-turn dedupe check and a budget check (`loop.go:259-295`). `Fetch` calls `checkURL`, which checks scheme, userinfo, an empty host and ports 80/443 only (`fetch.go:83-94,102`). It then issues a GET with the unrestricted path and query via `f.client.Do` (`fetch.go:105-108`). The dial-time guard and the redirect re-check block internal addresses only, so any public host is reachable. Nothing deterministic requires the URL to come from the user's message or from a prior search result. The only anti-injection control is a textual banner (`loop.go:252,306`), and a banner is not a security boundary. The lower-trust entrypoint is untrusted content: a fetched page, search snippet or other model-visible text. An attacker who controls such content could try to steer the model into fetching `https://attacker/\u2026?d=<conversation text>`. The affected principal is the chatting user, whose own data would leave to a third party without their approval. The tool runs under the server's identity with no user authority involved, so this is an action-binding and data-egress issue, not a privilege escalation. Whether any model complies with such an injection is a runtime, model-dependent fact that source reading cannot establish. The impact is also narrow: the attacker obtains only text the model chooses to place in the URL, and the UI shows each fetched URL in the step event (`loop.go:294,304`). The `web_search` query is a similar but weaker channel to the configured providers. Both the existence of the boundary gap and the result remain unproven at runtime, so this stays needs_validation.",
+  "claimed_root_cause": "Model-produced tool arguments flow straight into an outbound HTTP request. The only URL policy is scheme, port, userinfo and internal-IP blocking. No egress allowlist, provenance binding to user or search-derived URLs, or constraint on query length or content exists, and the only guard against injected instructions is a prompt banner.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/agent/loop.go",
+    "line": 295,
+    "scope": "toolRunner.run, fetch_url dispatch",
+    "description": "Model-chosen args.URL, steerable by untrusted fetched or search content, is passed to Fetcher.Fetch after only a non-empty check and a per-turn dedupe and budget check (lines 255-275)."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/search/fetch.go",
+    "line": 102,
+    "scope": "Fetcher.Fetch",
+    "description": "checkURL (lines 83-94) restricts scheme, userinfo and port 80/443 only. Path and query are unrestricted, and there is no host allowlist or provenance check."
+   },
+   {
+    "kind": "sink",
+    "file": "chat/internal/search/fetch.go",
+    "line": 108,
+    "scope": "Fetcher.Fetch",
+    "description": "f.client.Do issues a GET to the chosen public host with the model-chosen path and query. The dial guard blocks only internal addresses."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/search/fetch.go",
+    "line": 90,
+    "description": "The port and scheme checks are the only URL policy. There is no external-host allowlist and no check that the URL derives from the user message or search results."
+   },
+   {
+    "file": "chat/internal/agent/loop.go",
+    "line": 306,
+    "description": "Fetched text is returned to the model prefixed only by the soft untrusted banner defined at line 252. This is a guardrail prompt, not a deterministic boundary."
+   },
+   {
+    "file": "chat/internal/search/fetch.go",
+    "line": 37,
+    "description": "The dial Control hook blocks internal and reserved addresses only. It does not constrain data sent to public hosts, so the SSRF boundary holds while the egress gap remains."
+   }
+  ],
+  "reason": "The probe shows only that the model controls the path and query of an outbound GET to a public host, which is the purpose of a fetch tool (docs/web-search.md). It is not a new boundary: the SSRF guard, size cap, dedupe and budget are the documented controls. No successful prompt injection by a real model was demonstrated. Treat as residual design risk and hardening (cap URL length, or require fetched URLs to come from the user message or search results), not a vulnerability."
+ },
+ {
+  "verdict": "confirmed",
+  "fingerprint": "server/usage-aggregate-on-every-auth-unbounded-usage-rows",
+  "title": "Authentication aggregates all of a user's usage rows on every request; the table is never pruned",
+  "description": "selectUser LEFT JOINs the usage table and computes COUNT/SUM/MAX over every row the user has ever generated, on each authenticated request, on the single connection. Usage rows are inserted per request and removed only when the user is deleted.",
+  "root_cause": "Per-user totals are recomputed from an append-only table on the hot path, with no counters or retention.",
+  "intended_behavior": "Authentication should cost constant time regardless of history length.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/session.go",
+    "line": 60,
+    "scope": "authenticate",
+    "description": "Cookie user path calls s.users.ByID on every request (line 66 calls ByKey on the /v1 bearer path); authenticated low-privilege user is the lower-trust principal."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/users/store.go",
+    "line": 111,
+    "scope": "selectUser / ByID / ByKey",
+    "description": "Query LEFT JOINs usage on user_id and computes COUNT, SUM, SUM, MAX with GROUP BY over every row of that user; only usage_user(user_id) index exists (line 67), so the token sums need a table lookup per row."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/server/handlers.go",
+    "line": 109,
+    "scope": "proxyHandler",
+    "description": "Each permitted /v1 POST/PUT inserts a usage row via RecordUsage before the upstream is contacted; handleChat does the same at line 220. No per-user rate limit or cap is visible on /v1."
+   },
+   {
+    "kind": "sink",
+    "file": "chat/internal/users/store.go",
+    "line": 50,
+    "scope": "Open",
+    "description": "db.SetMaxOpenConns(1) serializes all DB work for all users on one connection, so a long aggregate delays other users' auth and writes (busy_timeout 5000 in the DSN at line 46)."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/users/store.go",
+    "line": 183,
+    "description": "RecordUsage only inserts; the only usage DELETE is on user deletion (line 178), so rows are never pruned."
+   },
+   {
+    "file": "chat/internal/users/store.go",
+    "line": 60,
+    "description": "usage table schema; only index is usage_user(user_id) at line 67, with no rollup counters on the users row."
+   },
+   {
+    "file": "chat/internal/server/handlers.go",
+    "line": 103,
+    "description": "Gate before RecordUsage rejects restricted users' ambiguous bodies, so the 'garbage body' claim only holds for unrestricted users or those naming an allowed model."
+   }
+  ],
+  "conditions": [
+   {
+    "kind": "authentication_level",
+    "description": "Any active user key or session."
+   },
+   {
+    "kind": "data_state",
+    "description": "The user has accumulated many usage rows (about 100k for 18 ms)."
+   }
+  ],
+  "execution": {
+   "attacker_perspective": "An authenticated user generating requests.",
+   "payloads": [
+    "Many small POST /v1/* requests that each record a usage row"
+   ],
+   "instructions": [
+    "Insert usage rows for a dummy user in steps up to 100k and time ByID for that user and for a second user with no rows."
+   ],
+   "observed_result": "ByID for the heavy user took 0.2 ms at 1k rows, 1.8 ms at 10k and 18 ms at 100k. The second user's own lookup stayed at about 15 microseconds. Cross-user queueing was not measured directly; it follows from the single connection."
+  },
+  "remediation": {
+   "strategy": "Keep running request and token counters (and last_used) on the users row, updated in RecordUsage, and prune or roll up old usage rows.",
+   "code_changes": [
+    {
+     "file_name": "chat/internal/users/store.go",
+     "fixed_code": "maintain counters in users and select them directly; drop the LEFT JOIN aggregate from selectUser"
+    }
+   ]
+  },
+  "severity": {
+   "likelihood": {
+    "score": "low",
+    "reason": "Needs about 100k requests for an 18 ms effect."
+   },
+   "impact": {
+    "score": "low",
+    "reason": "Mostly self-inflicted slowness plus small queueing for others."
+   },
+   "overall_severity": "low"
+  },
+  "confidence": {
+   "score": "medium",
+   "reason": "Per-user growth reproduced; effect on other users inferred from the single-connection design."
+  }
+ },
+ {
+  "verdict": "confirmed",
+  "fingerprint": "server/usage-model-string-unbounded-persistence",
+  "title": "A caller-chosen model string of up to 32 MB is stored per request with no length cap or retention",
+  "description": "On /v1 POST/PUT and /api/chat the model string is recorded in usage.model as sent. An unrestricted user (the default) can send any string, so each request can write up to the 32 MB body limit to the shared data volume, and nothing prunes usage rows.",
+  "root_cause": "No length or known-model validation before persisting a caller-supplied identifier, and no usage retention.",
+  "intended_behavior": "Usage rows should be small and bounded; a user should not be able to grow shared storage by sending junk model names.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/handlers.go",
+    "line": 95,
+    "scope": "proxyHandler",
+    "description": "An authenticated /v1 POST/PUT reads up to 32 MB (maxProxyBody) into memory. requestModel at line 100 extracts the single top-level 'model' string."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/server/handlers.go",
+    "line": 103,
+    "scope": "proxyHandler",
+    "description": "p.Allows(model) is true for any string when the caller has no allowlist. The ok check applies only when AllowedModels is non-nil, so no length or known-model check occurs."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/server/handlers.go",
+    "line": 109,
+    "scope": "proxyHandler",
+    "description": "RecordUsage is called with the verbatim model string before rp.ServeHTTP, so it happens regardless of upstream outcome."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/users/store.go",
+    "line": 184,
+    "scope": "Store.RecordUsage",
+    "description": "INSERT INTO usage(user_id,ts,model,input_tokens,output_tokens) stores the full string. There is no cap, and no pruning anywhere. The only usage deletion is Delete(user), which removes that user's rows."
+   },
+   {
+    "kind": "sink",
+    "file": "chat/internal/server/handlers.go",
+    "line": 220,
+    "scope": "handleChat",
+    "description": "The /api/chat equivalent calls RecordUsage with req.Model after agent.Run, even if Run errored. Validate (types.go:58) only requires Model != ''."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/agent/types.go",
+    "line": 58,
+    "description": "Validate checks only r.Model == ''; there is no model length cap, although System (20000) and messages are bounded."
+   },
+   {
+    "file": "chat/internal/users/store.go",
+    "line": 35,
+    "description": "Allows returns true for any string when AllowedModels == nil."
+   },
+   {
+    "file": "chat/internal/users/store.go",
+    "line": 63,
+    "description": "The usage.model column is unbounded TEXT NOT NULL, and the table has no retention mechanism."
+   },
+   {
+    "file": "chat/internal/server/handlers.go",
+    "line": 161,
+    "description": "The /api/chat body limit is maxChatBody = 32 MB, which is the only bound on model length there."
+   }
+  ],
+  "conditions": [
+   {
+    "kind": "authentication_level",
+    "description": "Any active user key or session."
+   },
+   {
+    "kind": "authorization_role",
+    "description": "The user has no model allowlist (the default); restricted users are blocked for unknown models."
+   },
+   {
+    "kind": "environmental_dependency",
+    "description": "Disk exhaustion depends on the /data volume size, which the repo does not set."
+   }
+  ],
+  "execution": {
+   "attacker_perspective": "An authenticated unrestricted user.",
+   "payloads": [
+    "POST /v1/<any> with {\"model\":\"<very long string>\"}",
+    "POST /api/chat with a long model"
+   ],
+   "instructions": [
+    "Call RecordUsage with models of 1 KB, 1 MB and 8 MB on a temp database and compare file growth."
+   ],
+   "observed_result": "Stored length equalled the string length at each size. Database plus WAL grew 8 KB, 1.07 MB and 17.9 MB respectively (about 2.2x for the 8 MB string). Filling a disk was not attempted."
+  },
+  "remediation": {
+   "strategy": "Reject models longer than about 256 bytes in proxyHandler and handleChat, truncate in RecordUsage as a backstop, and prune old usage rows.",
+   "code_changes": [
+    {
+     "file_name": "chat/internal/server/handlers.go",
+     "fixed_code": "if len(model) > 256 { writeErr(w, http.StatusBadRequest, \"invalid model\"); return }  // proxyHandler and handleChat"
+    },
+    {
+     "file_name": "chat/internal/users/store.go",
+     "fixed_code": "model = model[:min(len(model),256)] in RecordUsage"
+    }
+   ]
+  },
+  "severity": {
+   "likelihood": {
+    "score": "medium",
+    "reason": "One authenticated user and large requests; slow but easy."
+   },
+   "impact": {
+    "score": "medium",
+    "reason": "Can fill the shared volume (database, session key, auths) over many requests; recoverable by deleting rows."
+   },
+   "overall_severity": "medium"
+  },
+  "confidence": {
+   "score": "high",
+   "reason": "Growth reproduced; volume size and the number of requests to exhaust it are deployment facts."
+  }
+ },
+ {
+  "verdict": "confirmed",
+  "fingerprint": "users/sync-pull-page-unbounded-memory",
+  "title": "One user's sync pull materialises several times the stored data in memory, with no byte cap or concurrency limit",
+  "description": "ChatsSince bounds a page by row count (25), not bytes. A user can store 256 MB of chats (items up to 32 MB). Each row is copied from the driver into a string, then into a json.RawMessage, then into the response encoder. GET /api/sync has no concurrency cap and the compose file sets no memory limit.",
+  "root_cause": "Pagination is by row count only and the per-owner byte quota is much larger than a safe page.",
+  "intended_behavior": "A sync pull should have bounded memory per request regardless of what one user has stored.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/sync.go",
+    "line": 31,
+    "scope": "handleSyncPull",
+    "description": "GET /api/sync?since=N by any authenticated cookie principal. 'since' is client-controlled and an out-of-range value resets to 0. There is no concurrency or response size control."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/users/chats.go",
+    "line": 54,
+    "scope": "ChatsSince",
+    "description": "Query selects up to chatPage+1 rows including the full data TEXT column. Each row is scanned into a string (line 65) and copied to json.RawMessage (line 74). The page limit is a row count of 25 (line 18)."
+   },
+   {
+    "kind": "sink",
+    "file": "chat/internal/server/sync.go",
+    "line": 38,
+    "scope": "handleSyncPull",
+    "description": "writeJSON marshals the whole items slice into one response, which makes another full copy of up to the page's data before it is written."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/users/chats.go",
+    "line": 15,
+    "description": "MaxChats 2000, MaxChatBytes 256 MB per owner and chatPage 25 are the only bounds. The quota counts LENGTH(data) in the SUM query at line 111 and total stored bytes can approach 256 MB."
+   },
+   {
+    "file": "chat/internal/server/sync.go",
+    "line": 18,
+    "description": "maxSyncBody is 32 MB, so a single stored item can be 32 MB and 8 such items fit in one page."
+   },
+   {
+    "file": "docker-compose.yml",
+    "line": 1,
+    "description": "The chat service sets no mem_limit or deploy.resources, publishes 8080, and uses restart: unless-stopped."
+   },
+   {
+    "file": "chat/internal/server/server.go",
+    "line": 125,
+    "description": "writeJSON is the response writer used by handleSyncPull (matches the grep result) and has no size cap. It was located by grep, not read in full."
+   }
+  ],
+  "conditions": [
+   {
+    "kind": "authentication_level",
+    "description": "Any active user with a session cookie, and CHAT_SYNC enabled (default true)."
+   },
+   {
+    "kind": "data_state",
+    "description": "The user has stored a large history (up to the 256 MB quota)."
+   },
+   {
+    "kind": "environmental_dependency",
+    "description": "Whether the process is OOM-killed depends on host or container RAM, which the repo does not set."
+   }
+  ],
+  "execution": {
+   "attacker_perspective": "An authenticated user with sync enabled.",
+   "payloads": [
+    "PUT /api/sync/{id} x8 with ~16 MB JSON objects",
+    "then repeated GET /api/sync?since=0, several in parallel"
+   ],
+   "instructions": [
+    "Create one dummy user and store 8 items of about 16 MB.",
+    "Call ChatsSince(since=0) plus JSON encoding once, then four in parallel, sampling heap in use."
+   ],
+   "observed_result": "With 128 MB stored, one pull peaked at 697 MB of heap in use (about 5.4x the data) and four parallel pulls peaked at 1.47 GB. At the 256 MB quota this extrapolates to roughly twice that. No OOM kill was observed."
+  },
+  "remediation": {
+   "strategy": "Cap each page by cumulative bytes (about 4 MB, always at least one item, set more=true), add a per-process semaphore on /api/sync, and set a container memory limit.",
+   "code_changes": [
+    {
+     "file_name": "chat/internal/users/chats.go",
+     "fixed_code": "accumulate len(data) while scanning; stop the page and set more=true once the running total exceeds 4<<20 (after at least one item)"
+    },
+    {
+     "file_name": "docker-compose.yml",
+     "fixed_code": "mem_limit: 1g  # size to the host"
+    }
+   ]
+  },
+  "severity": {
+   "likelihood": {
+    "score": "medium",
+    "reason": "One account and ordinary requests; parallelism is free."
+   },
+   "impact": {
+    "score": "medium",
+    "reason": "Can take down the shared process (and the /v1 proxy) on a small host; recoverable by restart, no data loss. OOM itself not demonstrated."
+   },
+   "overall_severity": "medium"
+  },
+  "confidence": {
+   "score": "medium",
+   "reason": "Memory multiplier reproduced and independently re-read; the host RAM that decides OOM is unknown."
+  }
+ },
+ {
+  "verdict": "confirmed",
+  "fingerprint": "users/sync-put-quota-scan-length-data-single-conn",
+  "title": "Every sync write scans all of the owner's stored bytes on the single shared DB connection, adding latency for all users",
+  "description": "writeChat computes the owner's usage with SELECT COUNT(*), SUM(LENGTH(data)) inside a transaction before any cheap rejection, on the only database connection. A user holding a large history makes each tiny write cost a full scan, and every other user's authentication lookup queues behind it.",
+  "root_cause": "Quota is recomputed by scanning stored values on every write instead of being kept as a counter, on a single-connection pool.",
+  "intended_behavior": "A write should cost time proportional to its own size, and one user's writes should not noticeably slow others.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/sync.go",
+    "line": 41,
+    "scope": "handleSyncPut",
+    "description": "PUT /api/sync/{id}, authenticated cookie principal. Body up to 32 MB (maxSyncBody, line 18, decode at line 51). Validation is only chat id regex, updated>0 and data being a JSON object (lines 43-57)."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/server/sync.go",
+    "line": 59,
+    "scope": "handleSyncPut",
+    "description": "Calls chatStore.PutChat with the caller's user id and the raw data. No rate or concurrency limit is applied on this route."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/users/chats.go",
+    "line": 95,
+    "scope": "writeChat",
+    "description": "s.db.Begin() takes the only pooled connection (MaxOpenConns=1) and holds it until commit or rollback."
+   },
+   {
+    "kind": "sink",
+    "file": "chat/internal/users/chats.go",
+    "line": 111,
+    "scope": "writeChat",
+    "description": "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)),0) over all of the owner's non-deleted chats (excluding id), run before the quota comparison at line 115, which can return ErrQuota only after the scan."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/users/store.go",
+    "line": 50,
+    "description": "db.SetMaxOpenConns(1): every other DB user (auth ByID/ByKey, usage inserts, sync pulls) waits for the connection while the scan transaction is open."
+   },
+   {
+    "file": "chat/internal/users/chats.go",
+    "line": 17,
+    "description": "MaxChatBytes is 256 MB per owner, so the scanned volume can reach about 256 MB. The data column is TEXT (line 38)."
+   },
+   {
+    "file": "chat/internal/users/chats.go",
+    "line": 115,
+    "description": "The quota rejection happens after the scan, so over-quota PUTs still incur the full scan."
+   },
+   {
+    "file": "chat/internal/server/sync.go",
+    "line": 51,
+    "description": "Request body bound is 32 MB. This bounds request cost but not the stored-state-dependent scan cost."
+   }
+  ],
+  "conditions": [
+   {
+    "kind": "authentication_level",
+    "description": "Any active user with a session cookie, CHAT_SYNC enabled."
+   },
+   {
+    "kind": "data_state",
+    "description": "The attacker has stored a large history (the scan cost scales with it)."
+   }
+  ],
+  "execution": {
+   "attacker_perspective": "An authenticated user with sync enabled.",
+   "payloads": [
+    "PUT /api/sync/{id} with a ~100-byte object, repeated, after storing a large history"
+   ],
+   "instructions": [
+    "Store 64 MB for dummy user A, then loop tiny PutChat calls from 1, 8 and 32 goroutines.",
+    "Meanwhile time ByID for dummy user B."
+   ],
+   "observed_result": "A tiny write cost 6.5 ms with 8 MB stored, 27 ms with 32 MB and 47 ms with 64 MB (linear). Victim ByID went from about 17 microseconds to about 50 ms mean and 120-240 ms worst, with no further growth from 1 to 32 attacker goroutines. This is a latency tax, not an outage; at the 256 MB cap it extrapolates to roughly 200 ms per write."
+  },
+  "remediation": {
+   "strategy": "Keep a per-owner byte counter updated in the same transaction (or an indexed size column) so writes do not scan, and optionally rate-limit sync writes.",
+   "code_changes": [
+    {
+     "file_name": "chat/internal/users/chats.go",
+     "fixed_code": "replace the SUM(LENGTH(data)) scan with a chat_quota(owner,bytes,n) row updated by the same tx"
+    }
+   ]
+  },
+  "severity": {
+   "likelihood": {
+    "score": "medium",
+    "reason": "Trivial to run once the history is stored."
+   },
+   "impact": {
+    "score": "low",
+    "reason": "Adds tens to hundreds of ms to every user's requests while it runs; no stall or data impact shown."
+   },
+   "overall_severity": "low"
+  },
+  "confidence": {
+   "score": "high",
+   "reason": "Reproduced locally with a clear linear trend and independently re-read."
+  }
+ },
+ {
+  "verdict": "confirmed",
+  "fingerprint": "v1proxy-allowlist-bypass-nonpost-ws-routes",
+  "title": "Model allowlist is not applied to non-POST/PUT /v1 routes, so a restricted user can reach withheld models over the Responses WebSocket",
+  "description": "proxyHandler enforces the per-user model allowlist only inside an `if POST || PUT` block. Every other method, including a GET with `Upgrade: websocket`, goes straight to the reverse proxy with the privileged server key injected. Upstream serves GET /v1/responses as a WebSocket whose per-frame `model` is executed through the normal credential routing, and its per-turn auth re-runs the same access check that the injected shared key satisfies. A restricted user can therefore name a model the admin withheld in a WebSocket frame, and the gate never sees it. The local probe proved the gate-side half end to end; no real upstream executed a frame.",
+  "root_cause": "The gate is a denylist keyed on method and body shape, not a fail-closed method and path allowlist for restricted principals.",
+  "intended_behavior": "A restricted user must name exactly one allowed model, and the wrapper fails closed (docs/architecture.md, handlers.go comment on requestModel).",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/server.go",
+    "line": 82,
+    "scope": "Handler: mux.Handle(\"/v1/\", s.requireAuth(s.proxyHandler()))",
+    "description": "Any active user key or session cookie reaches the /v1/ catch-all for all methods and sub-paths. Only GET /v1/models is handled locally (line 81)."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/server/handlers.go",
+    "line": 94,
+    "scope": "proxyHandler closure",
+    "description": "The Allows/requestModel check sits inside `if r.Method == POST || PUT`. GET, including an Upgrade: websocket request, skips it and goes straight to rp.ServeHTTP at line 111."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/server/handlers.go",
+    "line": 85,
+    "scope": "ReverseProxy.Rewrite",
+    "description": "The outbound request has Cookie, Authorization, X-Api-Key and forwarding headers removed. Authorization is then set to the privileged server UPSTREAM_KEY."
+   },
+   {
+    "kind": "sink",
+    "file": "cliproxyapi/internal/api/server_routes.go",
+    "line": 90,
+    "scope": "v1.GET(\"/responses\", openaiResponsesHandlers.ResponsesWebsocket)",
+    "description": "Upstream WebSocket route behind standard auth, which the injected key satisfies. Each frame's model is read at openai_responses_websocket.go:723 and passed on with no reference to the chat-side allowlist. The realtime routes at lines 105-112 are also GET and ungated."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/server/handlers.go",
+    "line": 94,
+    "description": "Gate is conditional on POST/PUT only."
+   },
+   {
+    "file": "chat/internal/server/handlers.go",
+    "line": 111,
+    "description": "All other methods are forwarded unconditionally to the reverse proxy."
+   },
+   {
+    "file": "cliproxyapi/internal/api/server_routes.go",
+    "line": 90,
+    "description": "GET /v1/responses is a WebSocket handler under the standard auth middleware."
+   },
+   {
+    "file": "cliproxyapi/sdk/api/handlers/openai/openai_responses_websocket.go",
+    "line": 723,
+    "description": "The model is taken from the websocket frame payload (explicitRequestModelName), not from the HTTP upgrade request."
+   }
+  ],
+  "conditions": [
+   {
+    "kind": "authentication_level",
+    "description": "Any active user with a valid key or session cookie."
+   },
+   {
+    "kind": "authorization_role",
+    "description": "The user must be restricted (non-nil allowedModels); that is the principal the control exists for."
+   },
+   {
+    "kind": "system_configuration",
+    "description": "An upstream credential serving the target model must exist; for a withheld model this is true by construction because the user's model list comes from the same upstream."
+   },
+   {
+    "kind": "third_party_dependency",
+    "description": "Upstream /v1/responses WebSocket route is enabled (it is registered by default in the vendored CLIProxyAPI)."
+   }
+  ],
+  "execution": {
+   "attacker_perspective": "A restricted user holding a Bearer key.",
+   "payloads": [
+    "GET /v1/responses with Upgrade: websocket, then a response.create frame whose model is not in the user's allowlist",
+    "GET /v1/realtime?model=<withheld model>"
+   ],
+   "instructions": [
+    "Create a dummy user restricted to one model.",
+    "As that user send a raw HTTP/1.1 Upgrade request to /v1/responses with the Bearer key.",
+    "Observe whether the proxy completes the upgrade and what the upstream stub sees."
+   ],
+   "observed_result": "Control: POST /v1/chat/completions with a withheld model returned 403. A GET Upgrade to /v1/responses returned 101 Switching Protocols through the proxy, the upstream stub saw Authorization: Bearer server-key and Upgrade: websocket, and bytes flowed back after the upgrade. GET /v1/realtime?model=secret-z reached upstream with the query intact. No gate decision was made for either."
+  },
+  "remediation": {
+   "strategy": "For restricted users (AllowedModels() != nil), allow only an explicit method+path list and return 403 for everything else, including any request carrying Upgrade.",
+   "code_changes": [
+    {
+     "file_name": "chat/internal/server/handlers.go",
+     "fixed_code": "if p.AllowedModels() != nil && !restrictedRouteOK(r) { writeErr(w, http.StatusForbidden, \"route not allowed\"); return }  // restrictedRouteOK: POST on /v1/chat/completions, /v1/messages, /v1/responses, /v1/completions, /v1/messages/count_tokens; GET /v1/models; no Upgrade header"
+    }
+   ]
+  },
+  "severity": {
+   "likelihood": {
+    "score": "medium",
+    "reason": "Needs only a user key and one raw request; no special timing."
+   },
+   "impact": {
+    "score": "medium",
+    "reason": "Defeats the per-user model restriction (cost and policy control) but crosses no authentication or data-isolation boundary."
+   },
+   "overall_severity": "medium"
+  },
+  "confidence": {
+   "score": "medium",
+   "reason": "Gate bypass and the 101 through the real proxy code are reproduced locally; upstream per-turn auth and model routing were traced in source, but no real upstream executed a withheld model."
+  }
+ },
+ {
+  "verdict": "needs_validation",
+  "fingerprint": "v1proxy-model-gate-top-level-vs-realtime-session-model",
+  "title": "Model allowlist on /v1 POST checks only top-level `model`, but Codex realtime/live routes use `session.model`",
+  "description": "proxyHandler (handlers.go:94-110) runs requestModel on POST/PUT bodies. requestModel (handlers.go:121-152) reads only the top-level `model` key and skips nested values as RawMessage. Upstream CLIProxyAPI registers POST /v1/realtime, /v1/realtime/calls, /v1/realtime/client_secrets and /v1/realtime/sessions on the same engine (server_routes.go:105-110). For the call routes, modelFromJSON (live.go:786-800) returns session.model first and uses top-level `model` only as a fallback. prepareCallRequest (live.go:566) feeds that value into model selection, and rewriteCallRequestModel (live.go:603-623) writes it into session.model. For client_secrets, normalizeClientSecretSession (client_secret.go:341) reads only clientSession[\"model\"] from the session object. A restricted user can therefore send {\"model\":\"<allowed>\",\"session\":{\"type\":\"realtime\",\"model\":\"<not allowed>\"}}, which the gate passes, and upstream picks the nested model. The usage row also records the allowed model. The source trace is consistent. The boundary effect, that a restricted principal obtains a non-allowed model, depends on deployment: a Codex OAuth credential present, the live/realtime handler enabled, and what models the endpoint accepts. The impact is limited to bypassing a per-user model allowlist. It needs an authenticated, restricted user. It is the same class of boundary as the already-noted GET/WebSocket method gap, but a different root cause.",
+  "claimed_root_cause": "Parse-location disagreement between the chat gate and upstream. The gate enforces the top-level `model` key, while the Codex live handlers choose the executed model from `session.model` (preferred in modelFromJSON, the only source in createClientSecret/normalizeClientSecretSession). The gate does not check the key upstream will use.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/server.go",
+    "line": 82,
+    "scope": "mux.Handle(\"/v1/\", requireAuth(proxyHandler()))",
+    "description": "A restricted user (ccp_ bearer key or cookie) POSTs a JSON body to /v1/realtime, /v1/realtime/calls, /v1/realtime/client_secrets, /v1/realtime/sessions or /v1/live."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/server/handlers.go",
+    "line": 100,
+    "scope": "proxyHandler / requestModel",
+    "description": "requestModel returns the top-level model with ok=true when a single top-level `model` key exists. The nested session object is ignored. p.Allows passes, the body is replayed unchanged, and ReverseProxy injects the server UPSTREAM_KEY."
+   },
+   {
+    "kind": "propagation",
+    "file": "cliproxyapi/internal/api/server_routes.go",
+    "line": 106,
+    "scope": "realtime route registration",
+    "description": "The realtime/client_secrets/sessions POST routes are served by the same gin engine under realtimeAuth/standardAuth, which the injected shared key satisfies (same auth path the proxy uses for all /v1 traffic; exact middleware not re-read in detail)."
+   },
+   {
+    "kind": "propagation",
+    "file": "cliproxyapi/internal/client/codex/live/live.go",
+    "line": 786,
+    "scope": "modelFromJSON",
+    "description": "Returns trimmed Session.Model if non-empty, otherwise top-level Model. prepareCallRequest (line 566) uses it, and rewriteCallRequestModel (line 603-623) sets session.model to codexRealtimeModel(model). normalizeClientSecretSession (client_secret.go:341) uses only clientSession[\"model\"]."
+   },
+   {
+    "kind": "sink",
+    "file": "cliproxyapi/internal/client/codex/live/live.go",
+    "line": 247,
+    "scope": "Handle -> selectOAuth",
+    "description": "The upstream Codex realtime call is selected and executed with the model derived from session.model, not the top-level model the gate checked."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "chat/internal/server/handlers.go",
+    "line": 121,
+    "description": "requestModel decodes tokens at the top level only. Nested values are consumed as json.RawMessage and never inspected, so session.model is invisible to the gate."
+   },
+   {
+    "file": "cliproxyapi/internal/client/codex/live/live.go",
+    "line": 796,
+    "description": "modelFromJSON prefers payload.Session.Model over payload.Model."
+   },
+   {
+    "file": "cliproxyapi/internal/client/codex/live/client_secret.go",
+    "line": 341,
+    "description": "The model is read from clientSession[\"model\"] (the request's session object); no top-level model is consulted."
+   },
+   {
+    "file": "cliproxyapi/internal/api/server_routes.go",
+    "line": 109,
+    "description": "POST /v1/realtime/client_secrets and /sessions are registered with standardAuth on the same engine."
+   },
+   {
+    "file": "chat/internal/server/handlers.go",
+    "line": 103,
+    "description": "The fail-closed check only requires a single unambiguous top-level model that Allows(); it does not constrain nested keys."
+   }
+  ],
+  "blockers": [
+   "Local probe established that the chat gate passes a body whose nested session.model is withheld and forwards it unchanged with the server key; upstream modelFromJSON (live.go:786) prefers session.model. The result (a withheld realtime model actually executing) was not observed.",
+   "A Codex OAuth credential must be configured, because the realtime handler selects only codex OAuth credentials; this is a deployment fact outside the repository.",
+   "codexRealtimeModel maps gpt-realtime* to a default live model, so the executed model may differ from the requested one."
+  ],
+  "validation_plan": {
+   "local": "Done for the gate side: requestModel returns the allowed top-level model for {\"model\":\"gpt-x\",\"session\":{\"model\":\"secret-z\"}} and the proxy forwards the body unchanged. Remaining local step: unit-test live.modelFromJSON on the same body inside the cliproxyapi module once its dependencies are available offline.",
+   "deployment": "Owner check in staging with a dummy restricted user: confirm whether a Codex OAuth credential and the realtime routes are enabled; if not, this lead cannot execute and the method+path allowlist for lead v1proxy-allowlist-bypass-nonpost-ws-routes removes it anyway."
+  }
+ },
+ {
+  "verdict": "rejected",
+  "fingerprint": "v1proxy-shared-key-tunnel-hub-exposure",
+  "title": "Any chat user can reach upstream /v1/tunnel authenticated with the shared server key",
+  "description": "The chat /v1/ catch-all forwards /v1/tunnel for any active user and injects Authorization: Bearer UPSTREAM_KEY. Upstream registers /v1/tunnel outside the v1 auth group and authenticates by membership in allowedKeys, which is populated from config api-keys. The entrypoint writes UPSTREAM_KEY as the only api-key. Reachability is therefore established from source. No boundary-crossing impact is shown.",
+  "claimed_root_cause": "The proxy has no path allowlist, so internal or operator-only upstream endpoints that accept the server key are exposed to every chat user.",
+  "trace": [
+   {
+    "kind": "entrypoint",
+    "file": "chat/internal/server/server.go",
+    "line": 82,
+    "scope": "mux.Handle(\"/v1/\", requireAuth(proxyHandler))",
+    "description": "/v1/tunnel falls under the /v1/ prefix and is reachable by any authenticated user. The model gate does not apply to GET."
+   },
+   {
+    "kind": "propagation",
+    "file": "chat/internal/server/handlers.go",
+    "line": 85,
+    "scope": "ReverseProxy.Rewrite",
+    "description": "Replaces credentials with Bearer UPSTREAM_KEY. The path is unrestricted."
+   },
+   {
+    "kind": "sink",
+    "file": "cliproxyapi/internal/wstunnel/handler.go",
+    "line": 111,
+    "scope": "Hub.authenticateRequest",
+    "description": "Accepts a request whose key is in allowedKeys. The peer is then registered in the realm for that key."
+   }
+  ],
+  "evidence": [
+   {
+    "file": "cliproxyapi/internal/api/server_routes.go",
+    "line": 98,
+    "description": "/v1/tunnel is registered on the engine for GET and for other methods, outside the auth group."
+   },
+   {
+    "file": "cliproxyapi/internal/api/server_reload.go",
+    "line": 31,
+    "description": "allowedKeys is set from cfg.APIKeys via UpdateAllowedAPIKeys."
+   },
+   {
+    "file": "deploy/entrypoint.sh",
+    "line": 17,
+    "description": "The generated config's only api-key is UPSTREAM_KEY. This confirms the hub accepts the injected key."
+   }
+  ],
+  "reason": "The blocker the hunter raised, whether allowedKeys includes UPSTREAM_KEY, is settled by source: it does. The remaining question is impact. The hub only relays between peers that share the same key realm. This deployment runs no tunnel peers, because the chat product never uses the tunnel and UPSTREAM_KEY is an internal secret never given to clients. The only peers that could appear in that realm are other chat users who also joined through the proxy, and they are already authenticated users of the same service. No operator or other-principal peer is shown to exist, so there is no lower-trust to higher-trust boundary effect: no confidentiality, integrity or authority gain. The remaining effect is that users can use the upstream as a websocket relay, which is negligible resource use. The claim that it bypasses per-user model restrictions is wrong, because the tunnel does not invoke models. The real issue is the generic missing /v1 path allowlist, which is tracked under the proxy model-gate scope. As hardening, deny /v1/tunnel at the proxy. As a standalone vulnerability it is rejected for lack of impact across a boundary. Reconsider only if an operator deliberately connects tunnel peers using the shared key."
+ }
+]

@@ -1,0 +1,16 @@
+{
+  "run_id": "cliproxy-chat-run-2",
+  "repo": "cliproxy-chat",
+  "target": "/Users/aliradmanesh/Projects/cliproxy-chat",
+  "source_ref": {"commit": "2b032a9499b767dc5100c7c24817cfbc51db53c2", "dirty": false},
+  "profile": "standard",
+  "scope_paths": ["chat/ (revalidation of the 9 needs_validation leads and 1 rejected record from run-1)", "cliproxyapi/ read-only where reachable through /v1"],
+  "budget": null,
+  "execution_policy": "sandboxed-source-and-local-only",
+  "prior_runs": ["/Users/aliradmanesh/security-audit-skill/cliproxy-chat/run-1"],
+  "shared_file_owners": {"all": "parent"},
+  "notes": "Scoped revalidation run: no new hunting waves and no new coverage ledger. run-1/coverage-ledger.json (validated, 15 units) remains the source-coverage record. Local checks ran with macOS sandbox-exec: network denied except loopback, writes limited to the scratch dir, empty env allowlist, GOPROXY=off. Dependencies were fetched once, outside the sandbox, with go mod download pinned by go.sum (user-approved).",
+  "run_status": "incomplete",
+  "incomplete_reason": "scoped_revalidation_without_new_coverage_ledger",
+  "agents_spent": 3
+}
